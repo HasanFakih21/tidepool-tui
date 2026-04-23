@@ -7,7 +7,7 @@ use ratatui::{
 };
 
 use crate::{
-    app::App,
+    app::{App, SaveState},
     simulation::{Aquarium, Fish, FishColor, WORLD_HEIGHT, WORLD_WIDTH},
 };
 
@@ -61,7 +61,8 @@ fn render_tank(frame: &mut Frame<'_>, aquarium: &Aquarium, area: Rect, theme: Th
 
     if inner.width < 12 || inner.height < 6 {
         frame.render_widget(
-            Paragraph::new("make the terminal bigger").alignment(Alignment::Center),
+            Paragraph::new("make the terminal bigger\ntry at least 80x24")
+                .alignment(Alignment::Center),
             inner,
         );
         return;
@@ -112,6 +113,13 @@ fn render_panel(frame: &mut Frame<'_>, app: &App, area: Rect, theme: Theme) {
         Line::from(vec![
             Span::styled("tick   ", Style::default().fg(theme.water_dim)),
             Span::raw(app.aquarium.tick.to_string()),
+        ]),
+        Line::from(vec![
+            Span::styled("save   ", Style::default().fg(theme.water_dim)),
+            Span::styled(
+                app.save_state.label(),
+                Style::default().fg(save_state_color(app.save_state, theme)),
+            ),
         ]),
     ];
     frame.render_widget(
@@ -165,7 +173,7 @@ fn render_panel(frame: &mut Frame<'_>, app: &App, area: Rect, theme: Theme) {
 }
 
 fn render_help_bar(frame: &mut Frame<'_>, app: &App, area: Rect, theme: Theme) {
-    let save_state = if app.no_save { "no-save" } else { "autosave" };
+    let save_state = app.save_state.label();
     let text = Line::from(vec![
         Span::styled(" q ", key_style(theme)),
         Span::raw("quit "),
@@ -181,7 +189,7 @@ fn render_help_bar(frame: &mut Frame<'_>, app: &App, area: Rect, theme: Theme) {
         Span::raw("pause "),
         Span::styled(
             format!(" {save_state} "),
-            Style::default().fg(theme.water_dim),
+            Style::default().fg(save_state_color(app.save_state, theme)),
         ),
     ]);
     frame.render_widget(
@@ -349,6 +357,14 @@ fn score_color(score: u16, theme: Theme) -> Color {
         75..=100 => theme.good,
         50..=74 => theme.accent,
         _ => theme.warning,
+    }
+}
+
+fn save_state_color(save_state: SaveState, theme: Theme) -> Color {
+    match save_state {
+        SaveState::Enabled => theme.good,
+        SaveState::DisabledByFlag => theme.water_dim,
+        SaveState::DisabledAfterLoadError => theme.warning,
     }
 }
 

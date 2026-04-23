@@ -1,5 +1,5 @@
 use std::{
-    path::PathBuf,
+    path::{Path, PathBuf},
     time::{Duration, Instant},
 };
 
@@ -16,30 +16,66 @@ pub struct App {
     pub should_quit: bool,
     pub show_help: bool,
     pub status: String,
-    pub no_save: bool,
+    pub save_state: SaveState,
     pub save_path: PathBuf,
     pub tick_rate: Duration,
     rng: StdRng,
 }
 
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum SaveState {
+    Enabled,
+    DisabledByFlag,
+    DisabledAfterLoadError,
+}
+
+impl SaveState {
+    pub fn label(self) -> &'static str {
+        match self {
+            Self::Enabled => "autosave",
+            Self::DisabledByFlag => "no-save",
+            Self::DisabledAfterLoadError => "save-disabled",
+        }
+    }
+
+    pub fn is_enabled(self) -> bool {
+        matches!(self, Self::Enabled)
+    }
+}
+
 impl App {
     pub fn new(config: Config) -> Result<Self> {
         let save_path = storage::default_save_path();
-        let mut aquarium = if !config.no_save && save_path.exists() {
-            match storage::load(&save_path) {
-                Ok(mut aquarium) => {
-                    aquarium.log("Save restored. The fish remember you.");
-                    aquarium
-                }
-                Err(_) => Aquarium::seeded(config.seed),
-            }
-        } else {
-            Aquarium::seeded(config.seed)
-        };
+        Self::new_with_save_path(config, save_path)
+    }
 
-        if config.no_save {
+    fn new_with_save_path(config: Config, save_path: PathBuf) -> Result<Self> {
+        Self::new_with_quarantine(config, save_path, storage::quarantine)
+    }
+
+    fn new_with_quarantine<F>(config: Config, save_path: PathBuf, quarantine: F) -> Result<Self>
+    where
+        F: FnOnce(&Path) -> Result<PathBuf>,
+    {
+        let (aquarium, save_state, status) = if config.no_save {
+            let mut aquarium = Aquarium::seeded(config.seed);
             aquarium.log("Ephemeral session: saving is disabled.");
-        }
+            (
+                aquarium,
+                SaveState::DisabledByFlag,
+                String::from("started fresh with saving disabled"),
+            )
+        } else if save_path.exists() {
+            Self::load_or_quarantine(config.seed, &save_path, quarantine)
+        } else {
+            let mut aquarium = Aquarium::seeded(config.seed);
+            aquarium.log("Fresh tidepool started.");
+            (
+                aquarium,
+                SaveState::Enabled,
+                String::from("fresh tidepool started with autosave"),
+            )
+        };
 
         let rng_seed = config.seed ^ aquarium.tick.rotate_left(13) ^ 0xA51D_5EED_CAFE_BABE;
         Ok(Self {
@@ -47,12 +83,67 @@ impl App {
             paused: false,
             should_quit: false,
             show_help: false,
-            status: String::from("f feed | p plant | n fish | b bubbles | ? help | q quit"),
-            no_save: config.no_save,
+            status,
+            save_state,
             save_path,
             tick_rate: config.speed.duration(),
             rng: StdRng::seed_from_u64(rng_seed),
         })
+    }
+
+    fn load_or_quarantine<F>(
+        seed: u64,
+        save_path: &Path,
+        quarantine: F,
+    ) -> (Aquarium, SaveState, String)
+    where
+        F: FnOnce(&Path) -> Result<PathBuf>,
+    {
+        match storage::load(save_path) {
+            Ok(mut aquarium) => {
+                aquarium.log("Save restored. The fish remember you.");
+                (
+                    aquarium,
+                    SaveState::Enabled,
+                    String::from("save restored with autosave"),
+                )
+            }
+            Err(load_error) => {
+                let mut aquarium = Aquarium::seeded(seed);
+                match quarantine(save_path) {
+                    Ok(quarantined_path) => {
+                        aquarium.log(format!(
+                            "Save could not load; backup kept as {}.",
+                            quarantined_path.display()
+                        ));
+                        aquarium.log("Fresh tidepool started with autosave.");
+                        (
+                            aquarium,
+                            SaveState::Enabled,
+                            format!(
+                                "bad save quarantined: {}",
+                                quarantined_path
+                                    .file_name()
+                                    .and_then(|name| name.to_str())
+                                    .unwrap_or("backup")
+                            ),
+                        )
+                    }
+                    Err(quarantine_error) => {
+                        aquarium.log(format!("Save could not load: {load_error:#}."));
+                        aquarium.log(format!(
+                            "Could not move bad save aside: {quarantine_error:#}."
+                        ));
+                        aquarium.log("Saving disabled so the existing file stays untouched.");
+                        (
+                            aquarium,
+                            SaveState::DisabledAfterLoadError,
+                            String::from("save disabled: existing save could not be loaded"),
+                        )
+                    }
+                }
+            }
+        }
     }
 
     pub fn run(&mut self, terminal: &mut DefaultTerminal) -> Result<()> {
@@ -144,8 +235,8 @@ impl App {
     }
 
     fn save_now(&mut self) -> Result<()> {
-        if self.no_save {
-            self.status = String::from("saving disabled for this session");
+        if !self.save_state.is_enabled() {
+            self.status = format!("saving unavailable: {}", self.save_state.label());
             return Ok(());
         }
 
@@ -155,9 +246,106 @@ impl App {
     }
 
     fn save_on_exit(&mut self) -> Result<()> {
-        if !self.no_save {
+        if self.save_state.is_enabled() {
             storage::save(&self.save_path, &self.aquarium)?;
         }
         Ok(())
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use std::{
+        fs,
+        time::{SystemTime, UNIX_EPOCH},
+    };
+
+    use anyhow::anyhow;
+
+    use super::*;
+    use crate::config::TickSpeed;
+
+    #[test]
+    fn invalid_save_is_quarantined_before_new_autosave() {
+        let dir = unique_temp_dir();
+        let save_path = dir.join("aquarium.json");
+        fs::write(&save_path, "{ invalid json").unwrap();
+        let original_contents = fs::read_to_string(&save_path).unwrap();
+
+        let mut app = App::new_with_save_path(test_config(false), save_path.clone()).unwrap();
+        assert_eq!(app.save_state, SaveState::Enabled);
+        assert!(app.status.starts_with("bad save quarantined"));
+
+        app.save_on_exit().unwrap();
+
+        let quarantined = fs::read_dir(&dir)
+            .unwrap()
+            .map(|entry| entry.unwrap().path())
+            .find(|path| {
+                path.file_name()
+                    .unwrap()
+                    .to_string_lossy()
+                    .starts_with("aquarium.json.invalid-")
+            })
+            .unwrap();
+        assert_eq!(fs::read_to_string(quarantined).unwrap(), original_contents);
+        assert!(serde_json::from_str::<Aquarium>(&fs::read_to_string(save_path).unwrap()).is_ok());
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn quarantine_failure_disables_saving_to_protect_existing_save() {
+        let dir = unique_temp_dir();
+        let save_path = dir.join("aquarium.json");
+        fs::write(&save_path, "{ invalid json").unwrap();
+        let original_contents = fs::read_to_string(&save_path).unwrap();
+
+        let mut app = App::new_with_quarantine(test_config(false), save_path.clone(), |_| {
+            Err(anyhow!("simulated quarantine failure"))
+        })
+        .unwrap();
+        assert_eq!(app.save_state, SaveState::DisabledAfterLoadError);
+
+        app.save_on_exit().unwrap();
+
+        assert_eq!(fs::read_to_string(save_path).unwrap(), original_contents);
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    #[test]
+    fn no_save_flag_disables_saving() {
+        let dir = unique_temp_dir();
+        let save_path = dir.join("aquarium.json");
+
+        let mut app = App::new_with_save_path(test_config(true), save_path.clone()).unwrap();
+        app.save_on_exit().unwrap();
+
+        assert_eq!(app.save_state, SaveState::DisabledByFlag);
+        assert!(!save_path.exists());
+
+        fs::remove_dir_all(dir).unwrap();
+    }
+
+    fn test_config(no_save: bool) -> Config {
+        Config {
+            seed: 42,
+            no_save,
+            smoke_test: false,
+            speed: TickSpeed::Normal,
+        }
+    }
+
+    fn unique_temp_dir() -> PathBuf {
+        let dir = std::env::temp_dir().join(format!(
+            "tidepool-app-test-{}",
+            SystemTime::now()
+                .duration_since(UNIX_EPOCH)
+                .unwrap()
+                .as_nanos()
+        ));
+        fs::create_dir_all(&dir).unwrap();
+        dir
     }
 }
